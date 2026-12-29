@@ -5,7 +5,7 @@ const SITE_CONFIG = {
     title: "鱼沢Orange",
     bio: "B站虚拟主播「鱼沢Orange」（妖精管理局·猫猫祟祟）的专属音声按钮站！点击任意按钮即可播放，支持搜索、收藏、鬼畜重叠与倍速玩梗 🍊",
     // 如果有头像图片链接（如 OSS / 图床链接），填在下面引号里就会自动替换默认橘子徽章
-    avatarUrl: "",
+    avatarUrl: "https://i0.hdslb.com/bfs/face/54f9ac260a0daba5177550a296c5d083478e1075.jpg",
     links: [
         {
             label: "B站主页",
@@ -73,7 +73,7 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 function prepareAudioData() {
-    const rawList = Array.isArray(window.audioData) ? window.audioData : [];
+    const rawList = (typeof audioData !== "undefined" && Array.isArray(audioData)) ? audioData : [];
     const seenCategories = new Set();
 
     normalizedAudios = rawList.map((item, index) => {
@@ -148,7 +148,7 @@ function initProfileCard() {
     if (bioEl) bioEl.textContent = SITE_CONFIG.bio;
 
     if (SITE_CONFIG.avatarUrl && avatarWrap) {
-        avatarWrap.innerHTML = `<img src="${escapeHtml(SITE_CONFIG.avatarUrl)}" alt="${escapeHtml(SITE_CONFIG.title)} 头像">`;
+        avatarWrap.innerHTML = `<img src="${escapeHtml(SITE_CONFIG.avatarUrl)}" alt="${escapeHtml(SITE_CONFIG.title)} 头像" referrerpolicy="no-referrer">`;
     }
 
     if (totalStats) {
