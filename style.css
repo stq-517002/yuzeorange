@@ -723,6 +723,25 @@ body {
     display: inline-flex;
 }
 
+/* NEW 角标 */
+.new-tag {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 800;
+    line-height: 1;
+    padding: 3px 5px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #FF6B2B 0%, #FF9F43 100%);
+    color: #fff;
+    letter-spacing: 0.02em;
+    flex-shrink: 0;
+}
+
+.category-btn.playing .new-tag {
+    background: rgba(255, 255, 255, 0.25);
+    color: #fff;
+}
+
 /* 队列中状态 */
 .category-btn.queued {
     border-color: #FFA800;

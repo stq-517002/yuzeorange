@@ -58,6 +58,7 @@ let playbackSessionId = 0; // 每次停止都会递增，防止旧回调继续�
 let favoritesSet = new Set();
 let collapsedCategories = new Set();
 let showOnlyFavorites = false;
+let showOnlyNew = false;
 let searchKeyword = "";
 
 // =========================================
@@ -230,6 +231,14 @@ function initControlsAndEvents() {
         searchInput?.focus();
     });
 
+    // 只看最新
+    const newFilterBtn = document.getElementById("newFilterBtn");
+    newFilterBtn?.addEventListener("click", () => {
+        showOnlyNew = !showOnlyNew;
+        newFilterBtn.classList.toggle("active", showOnlyNew);
+        renderAll();
+    });
+
     // 只看收藏
     const favFilterBtn = document.getElementById("favFilterBtn");
     favFilterBtn?.addEventListener("click", () => {
@@ -260,9 +269,11 @@ function initControlsAndEvents() {
     document.getElementById("resetFilterBtn")?.addEventListener("click", () => {
         searchKeyword = "";
         showOnlyFavorites = false;
+        showOnlyNew = false;
         if (searchInput) searchInput.value = "";
         clearSearchBtn?.classList.add("hidden");
         favFilterBtn?.classList.remove("active");
+        newFilterBtn?.classList.remove("active");
         renderAll();
     });
 
@@ -436,6 +447,9 @@ function initCustomDropdown({ dropdownId, triggerId, menuId, labelId, iconId, in
 function getFilteredAudios() {
     const kw = searchKeyword.toLowerCase();
     return normalizedAudios.filter(audio => {
+        if (showOnlyNew && !audio.isNew) {
+            return false;
+        }
         if (showOnlyFavorites && !favoritesSet.has(audio._favKey)) {
             return false;
         }
@@ -461,9 +475,10 @@ function renderAll() {
     nav.innerHTML = "";
 
     // 搜索结果统计条
-    if (searchKeyword || showOnlyFavorites) {
+    if (searchKeyword || showOnlyFavorites || showOnlyNew) {
         resultBar.classList.remove("hidden");
         const descParts = [];
+        if (showOnlyNew) descParts.push("仅看最新");
         if (showOnlyFavorites) descParts.push("仅看收藏");
         if (searchKeyword) descParts.push(`关键词「${escapeHtml(searchKeyword)}」`);
         resultBar.innerHTML = `<span>${descParts.join(" · ")}：找到 <strong>${filtered.length}</strong> 条音声</span>`;
@@ -487,9 +502,9 @@ function renderAll() {
 
     emptyState?.classList.add("hidden");
 
-    // 收藏置顶区（非“仅看收藏”且非搜索状态下，有收藏时置顶展示）
+    // 收藏置顶区（非筛选状态下，有收藏时置顶展示）
     const favAudios = normalizedAudios.filter(a => favoritesSet.has(a._favKey));
-    if (!showOnlyFavorites && !searchKeyword && favAudios.length > 0) {
+    if (!showOnlyFavorites && !showOnlyNew && !searchKeyword && favAudios.length > 0) {
         nav.appendChild(createNavPill("⭐ 我的收藏", favAudios.length, "cat-sec-favorites"));
         container.appendChild(createCategorySection("⭐ 我的收藏", favAudios, "cat-sec-favorites", true));
     }
@@ -584,6 +599,7 @@ function createCategorySection(category, audios, sectionId, isFavSection) {
             <span class="btn-play-dot" aria-hidden="true"></span>
             <span class="btn-wave" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="btn-name">${highlightText(audio.name, searchKeyword)}</span>
+            ${audio.isNew ? '<span class="new-tag">NEW</span>' : ''}
         `;
         btn.addEventListener("click", () => handleAudioClick(audio));
 
