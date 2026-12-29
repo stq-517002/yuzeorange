@@ -1,594 +1,968 @@
-// 全局变量
-let playMode = 'single'; // single, loop, random
-let overlapPlay = true; // 是否重叠播放
-let activeAudios = []; // 当前活动的音频对象数组
-let playQueue = []; // 播放队列（当重叠播放关闭时）
-let isPlaying = false;
+// =========================================
+// 站点个性化配置（以后想换头像、简介、B站/直播间链接，直接改这里即可）
+// =========================================
+const SITE_CONFIG = {
+    title: "鱼沢Orange",
+    bio: "B站虚拟主播「鱼沢Orange」（妖精管理局·猫猫祟祟）的专属音声按钮站！点击任意按钮即可播放，支持搜索、收藏、鬼畜重叠与倍速玩梗 🍊",
+    // 如果有头像图片链接（如 OSS / 图床链接），填在下面引号里就会自动替换默认橘子徽章
+    avatarUrl: "",
+    links: [
+        {
+            label: "B站主页",
+            icon: "📺",
+            url: "https://space.bilibili.com/3546980622010599",
+            primary: true
+        },
+        {
+            label: "B站直播间",
+            icon: "🎙️",
+            url: "https://live.bilibili.com/1768503105",
+            primary: false
+        },
+        {
+            label: "百度网盘打包下载",
+            icon: "📦",
+            url: "https://pan.baidu.com/s/18RwRZqQeJ8bSAuhXMldkzQ?pwd=dba3",
+            primary: false
+        }
+    ]
+};
 
-// 页面加载完成后初始化
-document.addEventListener('DOMContentLoaded', function() {
-    initAudioButtonsByCategory();
+// =========================================
+// 全局状态
+// =========================================
+const STORAGE_KEYS = {
+    THEME: "yuze_orange_theme",
+    FAVORITES: "yuze_orange_favorites",
+    VOLUME: "yuze_orange_volume",
+    RATE: "yuze_orange_rate",
+    OVERLAP: "yuze_orange_overlap",
+    MODE: "yuze_orange_mode"
+};
+
+let normalizedAudios = []; // 带唯一 _uid 的音频列表
+let audioByUid = new Map();
+let categoriesOrder = [];
+
+let playMode = "single"; // single | loop | random | sequence
+let overlapPlay = true;
+let masterVolume = 0.8;
+let lastVolumeBeforeMute = 0.8;
+let playbackRate = 1.0;
+
+let activeAudios = []; // { instanceId, uid, audio, data }
+let playQueue = []; // [audioData, ...]
+let autoNextTimer = null;
+let playbackSessionId = 0; // 每次停止都会递增，防止旧回调继续触发连播
+
+let favoritesSet = new Set();
+let collapsedCategories = new Set();
+let showOnlyFavorites = false;
+let searchKeyword = "";
+
+// =========================================
+// 初始化
+// =========================================
+document.addEventListener("DOMContentLoaded", () => {
+    prepareAudioData();
+    loadUserPreferences();
+    initProfileCard();
+    initControlsAndEvents();
+    renderAll();
     updateStatusDisplay();
-    
-    // 添加用户交互激活
-    document.body.addEventListener('click', initAudioContext, { once: true });
 });
 
-// 初始化音频上下文（修复版）
-let audioContextInitialized = false;
-function initAudioContext() {
-    if (!audioContextInitialized) {
-        // 创建一个真正的静音音频文件（不是base64）
-        const silentAudio = new Audio();
-        
-        // 使用一个极短的静音MP3文件（更兼容）
-        silentAudio.src = 'https://assets.mixkit.co/sfx/preview/mixkit-interface-hint-notification-911.mp3?raw=1';
-        silentAudio.volume = 0.01; // 几乎听不见
-        
-        silentAudio.play().then(() => {
-            silentAudio.pause();
-            audioContextInitialized = true;
-            console.log('音频上下文已激活');
-        }).catch(e => {
-            console.log('音频上下文激活失败，但继续:', e);
-            audioContextInitialized = true; // 即使失败也标记为已激活
-        });
-    }
-}
+function prepareAudioData() {
+    const rawList = Array.isArray(window.audioData) ? window.audioData : [];
+    const seenCategories = new Set();
 
-// 按分类初始化按钮
-function initAudioButtonsByCategory() {
-    const container = document.getElementById('audioButtons');
-    container.innerHTML = '';
-    
-    // 获取所有分类
-    const categories = [...new Set(audioData.map(audio => audio.category))];
-    
-    // 为每个分类创建一个区域
-    categories.forEach(category => {
-        // 获取该分类下的所有音频
-        const categoryAudios = audioData.filter(audio => audio.category === category);
-        
-        // 创建分类容器
-        const categorySection = document.createElement('div');
-        categorySection.className = 'category-section';
-        
-        // 分类标题
-        const categoryHeader = document.createElement('div');
-        categoryHeader.className = 'category-header';
-        categoryHeader.innerHTML = `
-            <h2 class="category-title">${category}</h2>
-            <span class="category-count">${categoryAudios.length}个音频</span>
-        `;
-        
-        // 按钮容器
-        const buttonsContainer = document.createElement('div');
-        buttonsContainer.className = 'category-buttons';
-        
-        // 创建该分类下的所有按钮
-        categoryAudios.forEach(audio => {
-            const button = document.createElement('button');
-            button.className = 'category-btn';
-            button.dataset.id = audio.id;
-            button.innerHTML = `
-                <div class="btn-content">
-                    <div class="btn-name">${audio.name}</div>
-                </div>
-            `;
-            
-            button.addEventListener('click', function(e) {
-                e.preventDefault();
-                initAudioContext(); // 确保音频上下文已激活
-                handleAudioClick(audio);
-            });
-            
-            buttonsContainer.appendChild(button);
-        });
-        
-        // 组装
-        categorySection.appendChild(categoryHeader);
-        categorySection.appendChild(buttonsContainer);
-        container.appendChild(categorySection);
+    normalizedAudios = rawList.map((item, index) => {
+        const uid = `a_${index}_${item.id ?? index}`;
+        const category = (item.category || "未分类").trim();
+        if (!seenCategories.has(category)) {
+            seenCategories.add(category);
+            categoriesOrder.push(category);
+        }
+        const entry = {
+            ...item,
+            category,
+            _uid: uid,
+            _index: index,
+            _favKey: item.url || `${category}::${item.name}`
+        };
+        audioByUid.set(uid, entry);
+        return entry;
     });
 }
 
-// 处理音频点击
-function handleAudioClick(audioData) {
-    if (overlapPlay) {
-        // 重叠播放模式：立即播放，可以多个同时播放
-        playAudioImmediately(audioData);
-    } else {
-        // 顺序播放模式：添加到队列
-        addToPlayQueue(audioData);
+function loadUserPreferences() {
+    // 主题
+    const savedTheme = localStorage.getItem(STORAGE_KEYS.THEME);
+    if (savedTheme === "dark" || savedTheme === "light") {
+        document.documentElement.setAttribute("data-theme", savedTheme);
+    } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+        document.documentElement.setAttribute("data-theme", "dark");
+    }
+
+    // 收藏夹
+    try {
+        const savedFavs = JSON.parse(localStorage.getItem(STORAGE_KEYS.FAVORITES) || "[]");
+        if (Array.isArray(savedFavs)) {
+            favoritesSet = new Set(savedFavs);
+        }
+    } catch (_) {
+        favoritesSet = new Set();
+    }
+
+    // 音量 / 倍速 / 重叠 / 模式
+    const savedVol = parseFloat(localStorage.getItem(STORAGE_KEYS.VOLUME));
+    if (!Number.isNaN(savedVol) && savedVol >= 0 && savedVol <= 1) {
+        masterVolume = savedVol;
+        lastVolumeBeforeMute = savedVol > 0 ? savedVol : 0.8;
+    }
+
+    const savedRate = parseFloat(localStorage.getItem(STORAGE_KEYS.RATE));
+    if (!Number.isNaN(savedRate) && savedRate >= 0.5 && savedRate <= 3) {
+        playbackRate = savedRate;
+    }
+
+    const savedOverlap = localStorage.getItem(STORAGE_KEYS.OVERLAP);
+    if (savedOverlap !== null) {
+        overlapPlay = savedOverlap === "true";
+    }
+
+    const savedMode = localStorage.getItem(STORAGE_KEYS.MODE);
+    if (["single", "loop", "random", "sequence"].includes(savedMode)) {
+        playMode = savedMode;
     }
 }
 
-// 立即播放音频（修复版）- 主要修复在这里
-function playAudioImmediately(audioData) {
-    console.log('尝试播放:', audioData.name, audioData.url);
-    
-    // 清理URL中的特殊字符
-    let audioUrl = audioData.url;
-    
-    // 解码URL中的特殊字符（确保中文路径正确）
-    try {
-        // 先解码已编码的部分，然后重新编码
-        audioUrl = decodeURIComponent(audioUrl);
-        audioUrl = encodeURI(audioUrl);
-    } catch (e) {
-        console.log('URL处理正常:', audioUrl);
+function initProfileCard() {
+    const titleEl = document.getElementById("siteTitle");
+    const bioEl = document.getElementById("siteBio");
+    const avatarWrap = document.getElementById("profileAvatar");
+    const totalStats = document.getElementById("totalStats");
+    const linksWrap = document.getElementById("profileLinks");
+
+    if (titleEl) titleEl.textContent = SITE_CONFIG.title;
+    if (bioEl) bioEl.textContent = SITE_CONFIG.bio;
+
+    if (SITE_CONFIG.avatarUrl && avatarWrap) {
+        avatarWrap.innerHTML = `<img src="${escapeHtml(SITE_CONFIG.avatarUrl)}" alt="${escapeHtml(SITE_CONFIG.title)} 头像">`;
     }
-    
-    console.log('处理后的URL:', audioUrl);
-    
-    const audio = new Audio();
-    const uniqueAudioId = `audio_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    
-    // 设置音频事件
-    audio.oncanplaythrough = function() {
-        console.log('音频可以播放了:', audioData.name);
-    };
-    
-    audio.onerror = function(e) {
-        console.error('音频加载错误:', e, audio.error);
-        console.error('错误代码:', audio.error?.code, '错误消息:', audio.error?.message);
-        removeAudioFromActive(uniqueAudioId);
-        updateNowPlaying('播放失败: ' + audioData.name);
-        
-        // 尝试其他方式播放
-        setTimeout(() => tryAlternativePlay(audioData, audioUrl), 100);
-    };
-    
-    audio.onended = function() {
-        console.log('播放结束:', audioData.name);
-        removeAudioFromActive(uniqueAudioId);
-    };
-    
-    // 设置音量
-    audio.volume = 0.7;
-    
-    // 添加到活跃音频列表
-    activeAudios.push({ id: uniqueAudioId, audio: audio, data: audioData });
-    
-    // 更新按钮状态
-    updateButtonPlayState();
-    updateStatusDisplay();
-    
-    // 设置音频源并尝试播放
-    audio.src = audioUrl;
-    audio.load(); // 显式加载
-    
-    const playPromise = audio.play();
-    
-    if (playPromise !== undefined) {
-        playPromise.then(() => {
-            console.log('播放成功:', audioData.name);
-            updateNowPlaying('正在播放: ' + audioData.name);
-            isPlaying = true;
-        }).catch(error => {
-            console.error('播放失败:', error.name, error.message);
-            
-            // 根据错误类型处理
-            if (error.name === 'NotAllowedError') {
-                updateNowPlaying('请先点击页面激活音频权限');
-                
-                // 显示提示
-                const prompt = document.createElement('div');
-                prompt.style.cssText = `
-                    position: fixed;
-                    top: 50%;
-                    left: 50%;
-                    transform: translate(-50%, -50%);
-                    background: rgba(0,0,0,0.9);
-                    color: white;
-                    padding: 20px;
-                    border-radius: 10px;
-                    z-index: 10000;
-                    text-align: center;
-                `;
-                prompt.innerHTML = `
-                    <h3>需要激活音频权限</h3>
-                    <p>请先点击页面任意位置，然后再次点击播放按钮</p>
-                    <button onclick="this.parentElement.remove()" style="margin-top:10px;padding:5px 10px;">知道了</button>
-                `;
-                document.body.appendChild(prompt);
-            } else if (error.name === 'NotSupportedError') {
-                updateNowPlaying('音频格式不支持，尝试其他方式...');
-                tryAlternativePlay(audioData, audioUrl);
+
+    if (totalStats) {
+        totalStats.textContent = `🎵 共 ${normalizedAudios.length} 条音声 · ${categoriesOrder.length} 个分类`;
+    }
+
+    updateFavStats();
+
+    if (linksWrap) {
+        linksWrap.innerHTML = "";
+        SITE_CONFIG.links.forEach(link => {
+            if (link.url) {
+                const a = document.createElement("a");
+                a.className = `profile-link-btn${link.primary ? " primary" : ""}`;
+                a.href = link.url;
+                a.target = "_blank";
+                a.rel = "noopener noreferrer";
+                a.innerHTML = `<span>${link.icon}</span><span>${escapeHtml(link.label)}</span>`;
+                linksWrap.appendChild(a);
             } else {
-                updateNowPlaying('播放失败: ' + audioData.name);
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "profile-link-btn";
+                btn.innerHTML = `<span>${link.icon}</span><span>${escapeHtml(link.label)}</span>`;
+                btn.addEventListener("click", () => {
+                    showToast(`${link.label}链接暂未设置，可在 main.js 顶部填入`);
+                });
+                linksWrap.appendChild(btn);
             }
-            
-            removeAudioFromActive(uniqueAudioId);
         });
     }
 }
 
-// 尝试其他方式播放（备选方案）
-function tryAlternativePlay(audioData, originalUrl) {
-    console.log('尝试备选播放方案:', audioData.name);
-    
-    // 方案1：使用AudioContext（更底层）
-    try {
-        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-        
-        fetch(originalUrl)
-            .then(response => response.arrayBuffer())
-            .then(arrayBuffer => audioContext.decodeAudioData(arrayBuffer))
-            .then(audioBuffer => {
-                const source = audioContext.createBufferSource();
-                source.buffer = audioBuffer;
-                source.connect(audioContext.destination);
-                source.start();
-                
-                console.log('使用AudioContext播放成功:', audioData.name);
-                updateNowPlaying('正在播放: ' + audioData.name);
-                
-                source.onended = function() {
-                    console.log('AudioContext播放结束');
-                };
-            })
-            .catch(error => {
-                console.error('AudioContext播放失败:', error);
-                // 方案2：创建隐藏iframe播放
-                tryIframePlay(audioData, originalUrl);
-            });
-    } catch (error) {
-        console.error('AudioContext初始化失败:', error);
-        tryIframePlay(audioData, originalUrl);
+function updateFavStats() {
+    const favStats = document.getElementById("favStats");
+    if (favStats) {
+        favStats.textContent = `⭐ ${favoritesSet.size} 收藏`;
     }
 }
 
-// 方案2：使用iframe播放
-function tryIframePlay(audioData, url) {
-    console.log('尝试iframe播放:', audioData.name);
-    
-    const iframe = document.createElement('iframe');
-    iframe.style.display = 'none';
-    iframe.srcdoc = `
-        <!DOCTYPE html>
-        <html>
-        <body>
-            <audio src="${url}" autoplay></audio>
-        </body>
-        </html>
-    `;
-    
-    document.body.appendChild(iframe);
-    
-    setTimeout(() => {
-        document.body.removeChild(iframe);
-        updateNowPlaying('尝试播放中...');
-    }, 1000);
-}
-
-// 更新按钮播放状态（根据活跃音频数量）
-function updateButtonPlayState() {
-    const playingCountMap = {};
-    
-    activeAudios.forEach(item => {
-        const audioId = item.data.id;
-        playingCountMap[audioId] = (playingCountMap[audioId] || 0) + 1;
+// =========================================
+// 事件绑定
+// =========================================
+function initControlsAndEvents() {
+    // 主题切换
+    document.getElementById("themeToggleBtn")?.addEventListener("click", () => {
+        const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+        const nextTheme = isDark ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", nextTheme);
+        localStorage.setItem(STORAGE_KEYS.THEME, nextTheme);
+        showToast(nextTheme === "dark" ? "已切换至深色模式 🌙" : "已切换至暖阳浅色模式 ☀️");
     });
-    
-    document.querySelectorAll('.category-btn').forEach(button => {
-        const audioId = parseInt(button.dataset.id);
-        const isPlaying = playingCountMap[audioId] > 0;
-        
-        if (isPlaying) {
-            button.classList.add('playing');
+
+    // 快捷键弹窗
+    const modal = document.getElementById("shortcutsModal");
+    document.getElementById("shortcutsBtn")?.addEventListener("click", () => {
+        modal?.classList.remove("hidden");
+    });
+    document.getElementById("closeShortcutsBtn")?.addEventListener("click", () => {
+        modal?.classList.add("hidden");
+    });
+    modal?.addEventListener("click", e => {
+        if (e.target === modal) modal.classList.add("hidden");
+    });
+
+    // 搜索框
+    const searchInput = document.getElementById("searchInput");
+    const clearSearchBtn = document.getElementById("clearSearchBtn");
+    searchInput?.addEventListener("input", e => {
+        searchKeyword = e.target.value.trim();
+        clearSearchBtn?.classList.toggle("hidden", !searchKeyword);
+        renderAll();
+    });
+    clearSearchBtn?.addEventListener("click", () => {
+        if (searchInput) searchInput.value = "";
+        searchKeyword = "";
+        clearSearchBtn.classList.add("hidden");
+        renderAll();
+        searchInput?.focus();
+    });
+
+    // 只看收藏
+    const favFilterBtn = document.getElementById("favFilterBtn");
+    favFilterBtn?.addEventListener("click", () => {
+        showOnlyFavorites = !showOnlyFavorites;
+        favFilterBtn.classList.toggle("active", showOnlyFavorites);
+        renderAll();
+    });
+
+    // 全部折叠 / 展开
+    document.getElementById("toggleAllCollapseBtn")?.addEventListener("click", () => {
+        const allSections = document.querySelectorAll(".category-section");
+        const allCollapsed = collapsedCategories.size >= categoriesOrder.length;
+        if (allCollapsed) {
+            collapsedCategories.clear();
+            allSections.forEach(sec => sec.classList.remove("collapsed"));
         } else {
-            button.classList.remove('playing');
-        }
-    });
-}
-
-// 添加到播放队列（顺序播放模式）
-function addToPlayQueue(audioData) {
-    if (playQueue.length === 0 && activeAudios.length === 0) {
-        playFromQueue(audioData);
-    } else {
-        playQueue.push(audioData);
-        setQueuedState(audioData.id);
-    }
-    
-    updateQueueDisplay();
-}
-
-// 从队列播放
-function playFromQueue(audioData) {
-    let audioUrl = audioData.url;
-    
-    try {
-        audioUrl = decodeURIComponent(audioUrl);
-        audioUrl = encodeURI(audioUrl);
-    } catch (e) {
-        console.log('队列URL处理正常');
-    }
-    
-    const audio = new Audio();
-    const uniqueAudioId = Date.now();
-    
-    audio.onended = function() {
-        removeAudioFromActive(uniqueAudioId);
-        removePlayingState(audioData.id);
-        
-        if (playMode === 'loop') {
-            setTimeout(() => {
-                addToPlayQueue(audioData);
-            }, 500);
-        } else if (playMode === 'random') {
-            setTimeout(() => {
-                const randomAudio = getRandomAudio();
-                if (randomAudio) {
-                    addToPlayQueue(randomAudio);
+            categoriesOrder.forEach(cat => collapsedCategories.add(cat));
+            allSections.forEach(sec => {
+                if (!sec.classList.contains("fav-section")) {
+                    sec.classList.add("collapsed");
                 }
-            }, 1000);
-        } else {
-            setTimeout(() => {
-                playNextInQueue();
-            }, 500);
+            });
         }
-    };
-    
-    audio.onerror = function() {
-        removeAudioFromActive(uniqueAudioId);
-        removePlayingState(audioData.id);
-        updateNowPlaying('播放失败: ' + audioData.name);
-        playNextInQueue();
-    };
-    
-    activeAudios.push({ id: uniqueAudioId, audio: audio, data: audioData });
-    setPlayingState(audioData.id);
-    updateStatusDisplay();
-    
-    const index = playQueue.findIndex(item => item.id === audioData.id);
-    if (index > -1) {
-        playQueue.splice(index, 1);
-        removeQueuedState(audioData.id);
+        updateCollapseAllButtonUI();
+    });
+
+    // 重置筛选
+    document.getElementById("resetFilterBtn")?.addEventListener("click", () => {
+        searchKeyword = "";
+        showOnlyFavorites = false;
+        if (searchInput) searchInput.value = "";
+        clearSearchBtn?.classList.add("hidden");
+        favFilterBtn?.classList.remove("active");
+        renderAll();
+    });
+
+    // 底部控制条
+    document.getElementById("randomPlayBtn")?.addEventListener("click", () => playRandomAudio());
+    document.getElementById("stopAllBtn")?.addEventListener("click", () => stopAllAudio());
+
+    // 自定义模式下拉菜单
+    initCustomDropdown({
+        dropdownId: "playModeDropdown",
+        triggerId: "playModeTrigger",
+        menuId: "playModeMenu",
+        labelId: "playModeLabel",
+        iconId: "playModeIcon",
+        initialValue: playMode,
+        onSelect: val => changePlayMode(val)
+    });
+
+    // 自定义倍速下拉菜单
+    initCustomDropdown({
+        dropdownId: "rateDropdown",
+        triggerId: "rateTrigger",
+        menuId: "rateMenu",
+        labelId: "rateLabel",
+        initialValue: String(playbackRate),
+        onSelect: val => changePlaybackRate(parseFloat(val))
+    });
+
+    // 点击空白处关闭自定义下拉菜单
+    document.addEventListener("click", e => {
+        if (!e.target.closest(".custom-dropdown")) {
+            closeAllDropdowns();
+        }
+    });
+
+    const overlapToggle = document.getElementById("overlapToggle");
+    if (overlapToggle) {
+        overlapToggle.checked = overlapPlay;
+        overlapToggle.addEventListener("change", e => toggleOverlap(e.target.checked));
     }
-    
-    audio.src = audioUrl;
-    audio.load();
-    
-    const playPromise = audio.play();
-    
-    if (playPromise !== undefined) {
-        playPromise.then(() => {
-            updateNowPlaying('正在播放: ' + audioData.name);
-            isPlaying = true;
-        }).catch(error => {
-            console.error('队列播放失败:', error);
-            removeAudioFromActive(uniqueAudioId);
-            removePlayingState(audioData.id);
-            updateNowPlaying('播放失败: ' + audioData.name);
-            playNextInQueue();
+
+    const volumeSlider = document.getElementById("volumeSlider");
+    const volumeValue = document.getElementById("volumeValue");
+    const muteBtn = document.getElementById("muteBtn");
+    if (volumeSlider) {
+        volumeSlider.value = String(Math.round(masterVolume * 100));
+        if (volumeValue) volumeValue.textContent = `${Math.round(masterVolume * 100)}%`;
+        updateVolumeIcon();
+        volumeSlider.addEventListener("input", e => {
+            const val = parseInt(e.target.value, 10) / 100;
+            setMasterVolume(val);
         });
     }
+    muteBtn?.addEventListener("click", () => {
+        if (masterVolume > 0) {
+            lastVolumeBeforeMute = masterVolume;
+            setMasterVolume(0);
+        } else {
+            setMasterVolume(lastVolumeBeforeMute || 0.8);
+        }
+    });
+
+    // 回到顶部
+    const backToTopBtn = document.getElementById("backToTopBtn");
+    window.addEventListener("scroll", () => {
+        if (!backToTopBtn) return;
+        backToTopBtn.classList.toggle("hidden", window.scrollY < 320);
+    }, { passive: true });
+    backToTopBtn?.addEventListener("click", () => {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+
+    // 键盘快捷键
+    document.addEventListener("keydown", e => {
+        const tag = (e.target.tagName || "").toLowerCase();
+        const isTyping = tag === "input" || tag === "textarea" || tag === "select";
+
+        if (e.key === "Escape") {
+            if (document.querySelector(".custom-dropdown.open")) {
+                closeAllDropdowns();
+                return;
+            }
+            if (!modal?.classList.contains("hidden")) {
+                modal?.classList.add("hidden");
+                return;
+            }
+            if (isTyping) {
+                e.target.blur();
+                return;
+            }
+            stopAllAudio();
+            return;
+        }
+
+        if (isTyping) return;
+
+        if (e.key === "/") {
+            e.preventDefault();
+            searchInput?.focus();
+            searchInput?.select();
+        } else if (e.key === " ") {
+            e.preventDefault();
+            togglePauseResume();
+        } else if (e.key === "r" || e.key === "R") {
+            playRandomAudio();
+        } else if (e.key === "s" || e.key === "S") {
+            stopAllAudio();
+        } else if (e.key === "o" || e.key === "O") {
+            const toggle = document.getElementById("overlapToggle");
+            if (toggle) {
+                toggle.checked = !toggle.checked;
+                toggleOverlap(toggle.checked);
+            }
+        }
+    });
 }
 
-// 播放队列中的下一个
-function playNextInQueue() {
-    if (playQueue.length > 0) {
-        const nextAudio = playQueue.shift();
-        removeQueuedState(nextAudio.id);
-        playFromQueue(nextAudio);
-    } else {
-        updateNowPlaying('播放完成');
-        isPlaying = false;
+function closeAllDropdowns(exceptId = null) {
+    document.querySelectorAll(".custom-dropdown").forEach(dd => {
+        if (exceptId && dd.id === exceptId) return;
+        dd.classList.remove("open");
+        dd.querySelector(".dropdown-menu")?.classList.add("hidden");
+        dd.querySelector(".dropdown-trigger")?.setAttribute("aria-expanded", "false");
+    });
+}
+
+function initCustomDropdown({ dropdownId, triggerId, menuId, labelId, iconId, initialValue, onSelect }) {
+    const dropdown = document.getElementById(dropdownId);
+    const trigger = document.getElementById(triggerId);
+    const menu = document.getElementById(menuId);
+    const labelEl = document.getElementById(labelId);
+    const iconEl = iconId ? document.getElementById(iconId) : null;
+    if (!dropdown || !trigger || !menu) return;
+
+    const items = [...menu.querySelectorAll(".dropdown-item")];
+
+    function syncUI(val) {
+        const matched = items.find(btn => btn.dataset.value === String(val)) || items[0];
+        items.forEach(btn => btn.classList.toggle("active", btn === matched));
+        if (matched) {
+            if (labelEl && matched.dataset.label) labelEl.textContent = matched.dataset.label;
+            if (iconEl && matched.dataset.icon) iconEl.textContent = matched.dataset.icon;
+        }
     }
-    updateQueueDisplay();
+
+    syncUI(initialValue);
+
+    trigger.addEventListener("click", e => {
+        e.stopPropagation();
+        const willOpen = !dropdown.classList.contains("open");
+        closeAllDropdowns(willOpen ? dropdownId : null);
+        dropdown.classList.toggle("open", willOpen);
+        menu.classList.toggle("hidden", !willOpen);
+        trigger.setAttribute("aria-expanded", String(willOpen));
+    });
+
+    items.forEach(item => {
+        item.addEventListener("click", e => {
+            e.stopPropagation();
+            const val = item.dataset.value;
+            syncUI(val);
+            closeAllDropdowns();
+            if (onSelect) onSelect(val);
+        });
+    });
 }
 
-// 随机播放函数
-function playRandomAudio() {
-    if (audioData.length === 0) {
-        updateNowPlaying('没有音频可播放');
+// =========================================
+// 渲染逻辑（搜索、收藏、分类导航）
+// =========================================
+function getFilteredAudios() {
+    const kw = searchKeyword.toLowerCase();
+    return normalizedAudios.filter(audio => {
+        if (showOnlyFavorites && !favoritesSet.has(audio._favKey)) {
+            return false;
+        }
+        if (kw) {
+            const nameMatch = (audio.name || "").toLowerCase().includes(kw);
+            const catMatch = (audio.category || "").toLowerCase().includes(kw);
+            return nameMatch || catMatch;
+        }
+        return true;
+    });
+}
+
+function renderAll() {
+    const container = document.getElementById("audioButtons");
+    const nav = document.getElementById("categoryNav");
+    const emptyState = document.getElementById("emptyState");
+    const resultBar = document.getElementById("searchResultBar");
+
+    if (!container || !nav) return;
+
+    const filtered = getFilteredAudios();
+    container.innerHTML = "";
+    nav.innerHTML = "";
+
+    // 搜索结果统计条
+    if (searchKeyword || showOnlyFavorites) {
+        resultBar.classList.remove("hidden");
+        const descParts = [];
+        if (showOnlyFavorites) descParts.push("仅看收藏");
+        if (searchKeyword) descParts.push(`关键词「${escapeHtml(searchKeyword)}」`);
+        resultBar.innerHTML = `<span>${descParts.join(" · ")}：找到 <strong>${filtered.length}</strong> 条音声</span>`;
+    } else {
+        resultBar.classList.add("hidden");
+    }
+
+    if (filtered.length === 0) {
+        emptyState?.classList.remove("hidden");
+        const emptyTitle = document.getElementById("emptyTitle");
+        const emptyDesc = document.getElementById("emptyDesc");
+        if (showOnlyFavorites && !searchKeyword) {
+            if (emptyTitle) emptyTitle.textContent = "收藏夹还是空的";
+            if (emptyDesc) emptyDesc.textContent = "点击任意音声按钮右侧的小星星 ☆，就能把它加入收藏夹啦";
+        } else {
+            if (emptyTitle) emptyTitle.textContent = "没有找到匹配的音声";
+            if (emptyDesc) emptyDesc.textContent = "试试换个关键词，或者重置筛选条件看看吧";
+        }
         return;
     }
-    
-    initAudioContext();
-    
-    const randomAudio = getRandomAudio();
-    if (randomAudio) {
-        if (overlapPlay) {
-            playAudioImmediately(randomAudio);
-        } else {
-            addToPlayQueue(randomAudio);
+
+    emptyState?.classList.add("hidden");
+
+    // 收藏置顶区（非“仅看收藏”且非搜索状态下，有收藏时置顶展示）
+    const favAudios = normalizedAudios.filter(a => favoritesSet.has(a._favKey));
+    if (!showOnlyFavorites && !searchKeyword && favAudios.length > 0) {
+        nav.appendChild(createNavPill("⭐ 我的收藏", favAudios.length, "cat-sec-favorites"));
+        container.appendChild(createCategorySection("⭐ 我的收藏", favAudios, "cat-sec-favorites", true));
+    }
+
+    // 按分类分组渲染
+    const grouped = new Map();
+    categoriesOrder.forEach(cat => grouped.set(cat, []));
+    filtered.forEach(audio => {
+        if (!grouped.has(audio.category)) grouped.set(audio.category, []);
+        grouped.get(audio.category).push(audio);
+    });
+
+    let catIdx = 0;
+    grouped.forEach((audios, category) => {
+        if (audios.length === 0) return;
+        const secId = `cat-sec-${catIdx++}`;
+        nav.appendChild(createNavPill(category, audios.length, secId));
+        container.appendChild(createCategorySection(category, audios, secId, false));
+    });
+
+    updateButtonStates();
+    updateCollapseAllButtonUI();
+}
+
+function createNavPill(label, count, targetId) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cat-nav-pill";
+    btn.innerHTML = `<span>${escapeHtml(label)}</span><span class="pill-count">${count}</span>`;
+    btn.addEventListener("click", () => {
+        const target = document.getElementById(targetId);
+        if (target) {
+            target.classList.remove("collapsed");
+            collapsedCategories.delete(label);
+            updateCollapseAllButtonUI();
+            target.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+    });
+    return btn;
+}
+
+function createCategorySection(category, audios, sectionId, isFavSection) {
+    const section = document.createElement("section");
+    section.id = sectionId;
+    section.className = `category-section${isFavSection ? " fav-section" : ""}`;
+    if (!isFavSection && !searchKeyword && collapsedCategories.has(category)) {
+        section.classList.add("collapsed");
+    }
+
+    const header = document.createElement("div");
+    header.className = "category-header";
+    header.innerHTML = `
+        <div class="category-header-left">
+            <h2 class="category-title">${escapeHtml(category)}</h2>
+            <span class="category-count">${audios.length}</span>
+        </div>
+        <div class="category-header-right">
+            <button type="button" class="cat-random-btn" title="在本分类中随机播放一条">🎲 随机</button>
+            <button type="button" class="collapse-chevron" title="折叠/展开本分类" aria-label="折叠或展开本分类">▾</button>
+        </div>
+    `;
+
+    // 单分类随机播放
+    header.querySelector(".cat-random-btn").addEventListener("click", e => {
+        e.stopPropagation();
+        const pick = audios[Math.floor(Math.random() * audios.length)];
+        if (pick) handleAudioClick(pick);
+    });
+
+    // 折叠/展开
+    header.addEventListener("click", () => {
+        const nowCollapsed = section.classList.toggle("collapsed");
+        if (!isFavSection) {
+            if (nowCollapsed) collapsedCategories.add(category);
+            else collapsedCategories.delete(category);
+            updateCollapseAllButtonUI();
+        }
+    });
+
+    const buttonsWrap = document.createElement("div");
+    buttonsWrap.className = "category-buttons";
+
+    audios.forEach(audio => {
+        const wrap = document.createElement("div");
+        wrap.className = "voice-btn-wrap";
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "category-btn";
+        btn.dataset.uid = audio._uid;
+        btn.innerHTML = `
+            <span class="btn-play-dot" aria-hidden="true"></span>
+            <span class="btn-wave" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="btn-name">${highlightText(audio.name, searchKeyword)}</span>
+        `;
+        btn.addEventListener("click", () => handleAudioClick(audio));
+
+        const isFav = favoritesSet.has(audio._favKey);
+        const starBtn = document.createElement("button");
+        starBtn.type = "button";
+        starBtn.className = `fav-star-btn${isFav ? " is-fav" : ""}`;
+        starBtn.title = isFav ? "取消收藏" : "加入收藏";
+        starBtn.setAttribute("aria-label", isFav ? "取消收藏" : "加入收藏");
+        starBtn.textContent = isFav ? "★" : "☆";
+        starBtn.addEventListener("click", e => {
+            e.stopPropagation();
+            toggleFavorite(audio);
+        });
+
+        wrap.appendChild(btn);
+        wrap.appendChild(starBtn);
+        buttonsWrap.appendChild(wrap);
+    });
+
+    section.appendChild(header);
+    section.appendChild(buttonsWrap);
+    return section;
+}
+
+function updateCollapseAllButtonUI() {
+    const icon = document.getElementById("toggleAllCollapseIcon");
+    const text = document.getElementById("toggleAllCollapseText");
+    const allCollapsed = categoriesOrder.length > 0 && collapsedCategories.size >= categoriesOrder.length;
+    if (icon) icon.textContent = allCollapsed ? "⊞" : "⊟";
+    if (text) text.textContent = allCollapsed ? "全部展开" : "全部折叠";
+}
+
+function toggleFavorite(audio) {
+    if (favoritesSet.has(audio._favKey)) {
+        favoritesSet.delete(audio._favKey);
+        showToast(`已取消收藏「${audio.name}」`);
+    } else {
+        favoritesSet.add(audio._favKey);
+        showToast(`已收藏「${audio.name}」⭐`);
+    }
+    localStorage.setItem(STORAGE_KEYS.FAVORITES, JSON.stringify([...favoritesSet]));
+    updateFavStats();
+    renderAll();
+}
+
+// =========================================
+// 核心音频播放引擎（支持重叠 / 队列 / 循环 / 随机连播 / 顺序连播 / 倍速）
+// =========================================
+function sanitizeAudioUrl(rawUrl) {
+    if (!rawUrl) return "";
+    const trimmed = String(rawUrl).trim();
+    // OSS 链接通常已完成百分号编码，仅在包含空格或非 ASCII 字符时再编码，避免破坏特殊字符
+    if (/[^\x20-\x7E]|\s/.test(trimmed)) {
+        try {
+            return encodeURI(decodeURI(trimmed));
+        } catch (_) {
+            return encodeURI(trimmed);
         }
     }
-    
-    const randomBtn = document.querySelector('.random-btn');
-    const originalText = randomBtn.textContent;
-    randomBtn.textContent = ` 选择: ${randomAudio.name}`;
-    
-    setTimeout(() => {
-        randomBtn.textContent = originalText;
-    }, 2000);
+    return trimmed;
 }
 
-// 获取随机音频
-function getRandomAudio() {
-    if (audioData.length === 0) return null;
-    const randomIndex = Math.floor(Math.random() * audioData.length);
-    return audioData[randomIndex];
+function handleAudioClick(audioData) {
+    clearAutoNextTimer();
+
+    if (overlapPlay) {
+        playAudioInstance(audioData, playbackSessionId);
+    } else {
+        if (activeAudios.length === 0 && playQueue.length === 0) {
+            playAudioInstance(audioData, playbackSessionId);
+        } else {
+            playQueue.push(audioData);
+            updateButtonStates();
+            updateStatusDisplay();
+            showToast(`已加入队列：${audioData.name}`);
+        }
+    }
 }
 
-// 改变播放模式
+function playAudioInstance(audioData, sessionId) {
+    const url = sanitizeAudioUrl(audioData.url);
+    const audio = new Audio();
+    audio.preload = "auto";
+    audio.volume = masterVolume;
+    audio.playbackRate = playbackRate;
+    audio.src = url;
+
+    const instanceId = `inst_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const record = { instanceId, uid: audioData._uid, audio, data: audioData };
+
+    activeAudios.push(record);
+    updateButtonStates();
+    updateStatusDisplay(`正在播放：${audioData.name}`);
+
+    audio.addEventListener("ended", () => {
+        removeActiveAudio(instanceId);
+        if (sessionId !== playbackSessionId) return;
+        handleTrackEnded(audioData, sessionId);
+    });
+
+    audio.addEventListener("error", () => {
+        removeActiveAudio(instanceId);
+        if (sessionId !== playbackSessionId) return;
+        updateStatusDisplay(`加载失败：${audioData.name}`);
+        showToast(`音频加载失败：${audioData.name}`);
+        if (!overlapPlay && playQueue.length > 0) {
+            playNextFromQueue(sessionId);
+        }
+    });
+
+    const playPromise = audio.play();
+    if (playPromise !== undefined) {
+        playPromise.catch(err => {
+            removeActiveAudio(instanceId);
+            if (err.name === "NotAllowedError") {
+                showToast("浏览器限制了自动播放，请再次点击按钮即可 🔊");
+                updateStatusDisplay("请点击任意音声按钮开始播放");
+            } else {
+                updateStatusDisplay(`播放失败：${audioData.name}`);
+            }
+        });
+    }
+}
+
+function handleTrackEnded(finishedAudio, sessionId) {
+    // 1. 优先消化非重叠模式下的队列
+    if (!overlapPlay && playQueue.length > 0) {
+        autoNextTimer = setTimeout(() => {
+            if (sessionId !== playbackSessionId) return;
+            playNextFromQueue(sessionId);
+        }, 250);
+        return;
+    }
+
+    // 2. 根据播放模式决定下一首（重叠和非重叠模式下均可生效）
+    if (playMode === "loop") {
+        autoNextTimer = setTimeout(() => {
+            if (sessionId !== playbackSessionId) return;
+            playAudioInstance(finishedAudio, sessionId);
+        }, 300);
+    } else if (playMode === "random") {
+        autoNextTimer = setTimeout(() => {
+            if (sessionId !== playbackSessionId) return;
+            const pool = getFilteredAudios();
+            const sourceList = pool.length > 0 ? pool : normalizedAudios;
+            if (sourceList.length === 0) return;
+            let next = sourceList[Math.floor(Math.random() * sourceList.length)];
+            if (sourceList.length > 1 && next._uid === finishedAudio._uid) {
+                next = sourceList[(sourceList.indexOf(next) + 1) % sourceList.length];
+            }
+            playAudioInstance(next, sessionId);
+        }, 450);
+    } else if (playMode === "sequence") {
+        autoNextTimer = setTimeout(() => {
+            if (sessionId !== playbackSessionId) return;
+            const nextIdx = (finishedAudio._index + 1) % normalizedAudios.length;
+            const next = normalizedAudios[nextIdx];
+            if (next) playAudioInstance(next, sessionId);
+        }, 350);
+    } else {
+        if (activeAudios.length === 0) {
+            updateStatusDisplay("播放完成 · 等待下一次点击");
+        }
+    }
+}
+
+function playNextFromQueue(sessionId) {
+    if (playQueue.length === 0) {
+        if (activeAudios.length === 0) {
+            updateStatusDisplay("播放完成");
+        }
+        return;
+    }
+    const nextAudio = playQueue.shift();
+    updateButtonStates();
+    playAudioInstance(nextAudio, sessionId);
+}
+
+function removeActiveAudio(instanceId) {
+    const idx = activeAudios.findIndex(item => item.instanceId === instanceId);
+    if (idx > -1) {
+        activeAudios.splice(idx, 1);
+    }
+    updateButtonStates();
+    updateStatusDisplay();
+}
+
+function clearAutoNextTimer() {
+    if (autoNextTimer) {
+        clearTimeout(autoNextTimer);
+        autoNextTimer = null;
+    }
+}
+
+function playRandomAudio() {
+    const pool = getFilteredAudios();
+    const list = pool.length > 0 ? pool : normalizedAudios;
+    if (list.length === 0) {
+        showToast("当前没有可播放的音频");
+        return;
+    }
+    const pick = list[Math.floor(Math.random() * list.length)];
+    handleAudioClick(pick);
+}
+
+function stopAllAudio() {
+    playbackSessionId += 1;
+    clearAutoNextTimer();
+
+    activeAudios.forEach(item => {
+        try {
+            item.audio.pause();
+            item.audio.currentTime = 0;
+        } catch (_) {}
+    });
+    activeAudios = [];
+    playQueue = [];
+
+    updateButtonStates();
+    updateStatusDisplay("已停止所有播放");
+}
+
+function togglePauseResume() {
+    if (activeAudios.length === 0) return;
+    const anyPlaying = activeAudios.some(item => !item.audio.paused);
+    if (anyPlaying) {
+        activeAudios.forEach(item => item.audio.pause());
+        updateStatusDisplay("已暂停（按空格继续）");
+    } else {
+        activeAudios.forEach(item => item.audio.play().catch(() => {}));
+        const latest = activeAudios[activeAudios.length - 1];
+        updateStatusDisplay(`正在播放：${latest.data.name}`);
+    }
+    updateEqAnimation();
+}
+
 function changePlayMode(mode) {
     playMode = mode;
-    updateStatusDisplay();
+    localStorage.setItem(STORAGE_KEYS.MODE, mode);
+    const labels = {
+        single: "普通模式",
+        loop: "单曲循环模式 🔁",
+        random: "随机连播模式 🔀",
+        sequence: "顺序连播模式 ⏭️"
+    };
+    showToast(`已切换：${labels[mode] || mode}`);
 }
 
-// 切换重叠播放
+function changePlaybackRate(rate) {
+    playbackRate = rate;
+    localStorage.setItem(STORAGE_KEYS.RATE, String(rate));
+    activeAudios.forEach(item => {
+        item.audio.playbackRate = rate;
+    });
+    showToast(`播放倍速：${rate}x`);
+}
+
 function toggleOverlap(isEnabled) {
     overlapPlay = isEnabled;
-    updateStatusDisplay();
-    
-    const descElement = document.getElementById('overlapDesc');
+    localStorage.setItem(STORAGE_KEYS.OVERLAP, String(isEnabled));
     if (isEnabled) {
-        descElement ? descElement.textContent = '开启重叠播放可同时播放多个音频' : null;
-        
-        if (playQueue.length > 0) {
-            playQueue.forEach(audio => {
-                removeQueuedState(audio.id);
-            });
-            playQueue = [];
-            updateQueueDisplay();
-        }
+        playQueue = [];
+        showToast("重叠播放已开启：可同时叠播多条音声 ⚡");
     } else {
-        descElement ? descElement.textContent = '关闭重叠播放将按顺序播放音频' : null;
-        
         if (activeAudios.length > 1) {
-            for (let i = 1; i < activeAudios.length; i++) {
-                activeAudios[i].audio.pause();
-                removePlayingState(activeAudios[i].data.id);
-            }
-            const firstAudio = activeAudios[0];
-            activeAudios = [firstAudio];
-            updateButtonPlayState();
+            const keep = activeAudios[activeAudios.length - 1];
+            activeAudios.slice(0, -1).forEach(item => {
+                item.audio.pause();
+                item.audio.currentTime = 0;
+            });
+            activeAudios = [keep];
         }
+        showToast("重叠播放已关闭：将按队列顺序播放");
     }
+    updateButtonStates();
+    updateStatusDisplay();
 }
 
-// 更新状态显示
-function updateStatusDisplay() {
-    const overlapStatus = document.getElementById('overlapStatus');
-    const overlapToggle = document.getElementById('overlapToggle');
-    
-    if (overlapPlay) {
-        overlapStatus.textContent = '开启';
-        overlapStatus.className = 'status-on';
-        overlapToggle.checked = true;
-    } else {
-        overlapStatus.textContent = '关闭';
-        overlapStatus.className = 'status-off';
-        overlapToggle.checked = false;
-    }
-    
-    updateQueueDisplay();
-}
-
-// 更新队列显示
-function updateQueueDisplay() {
-    const queueElement = document.getElementById('playQueue');
-    if (queueElement) {
-        queueElement.textContent = `队列: ${playQueue.length}`;
-    }
-}
-
-// 更新当前播放显示
-function updateNowPlaying(text) {
-    const nowPlayingElement = document.getElementById('nowPlaying');
-    if (nowPlayingElement) {
-        nowPlayingElement.textContent = text;
-    }
-}
-
-// 设置按钮播放状态
-function setPlayingState(audioId) {
-    const button = document.querySelector(`[data-id="${audioId}"]`);
-    if (button) {
-        button.classList.add('playing');
-    }
-}
-
-// 移除按钮播放状态
-function removePlayingState(audioId) {
-    const button = document.querySelector(`[data-id="${audioId}"]`);
-    if (button) {
-        button.classList.remove('playing');
-    }
-}
-
-// 设置队列状态
-function setQueuedState(audioId) {
-    const button = document.querySelector(`[data-id="${audioId}"]`);
-    if (button) {
-        button.classList.add('queued');
-    }
-}
-
-// 移除队列状态
-function removeQueuedState(audioId) {
-    const button = document.querySelector(`[data-id="${audioId}"]`);
-    if (button) {
-        button.classList.remove('queued');
-    }
-}
-
-// 从活跃音频列表中移除
-function removeAudioFromActive(uniqueAudioId) {
-    const index = activeAudios.findIndex(item => item.id === uniqueAudioId);
-    if (index > -1) {
-        activeAudios.splice(index, 1);
-    }
-    updateButtonPlayState();
-}
-
-// 停止所有音频
-function stopAllAudio() {
+function setMasterVolume(val) {
+    masterVolume = Math.max(0, Math.min(1, val));
+    localStorage.setItem(STORAGE_KEYS.VOLUME, String(masterVolume));
     activeAudios.forEach(item => {
-        item.audio.pause();
-        item.audio.currentTime = 0;
+        item.audio.volume = masterVolume;
     });
-    
-    activeAudios = [];
-    
-    playQueue.forEach(audio => {
-        removeQueuedState(audio.id);
-    });
-    playQueue = [];
-    
-    updateButtonPlayState();
-    
-    updateNowPlaying('已停止');
-    updateQueueDisplay();
-    isPlaying = false;
+
+    const slider = document.getElementById("volumeSlider");
+    const label = document.getElementById("volumeValue");
+    const pct = Math.round(masterVolume * 100);
+    if (slider) slider.value = String(pct);
+    if (label) label.textContent = `${pct}%`;
+    updateVolumeIcon();
 }
 
-// 键盘快捷键
-document.addEventListener('keydown', function(e) {
-    if (e.key === ' ') {
-        e.preventDefault();
-        if (activeAudios.length > 0) {
-            const firstAudio = activeAudios[0].audio;
-            if (firstAudio.paused) {
-                activeAudios.forEach(item => item.audio.play());
-                updateNowPlaying('继续播放');
-            } else {
-                activeAudios.forEach(item => item.audio.pause());
-                updateNowPlaying('已暂停');
-            }
-        }
-    } else if (e.key === 'r' || e.key === 'R') {
-        playRandomAudio();
-    } else if (e.key === 's' || e.key === 'S') {
-        stopAllAudio();
-    } else if (e.key === 'Escape') {
-        stopAllAudio();
-    } else if (e.key === 'o' || e.key === 'O') {
-        const toggle = document.getElementById('overlapToggle');
-        toggle.checked = !toggle.checked;
-        toggleOverlap(toggle.checked);
+function updateVolumeIcon() {
+    const muteBtn = document.getElementById("muteBtn");
+    if (!muteBtn) return;
+    if (masterVolume === 0) muteBtn.textContent = "🔇";
+    else if (masterVolume < 0.45) muteBtn.textContent = "🔉";
+    else muteBtn.textContent = "🔊";
+}
+
+// =========================================
+// 状态栏与按钮高亮同步
+// =========================================
+function updateButtonStates() {
+    const playingUids = new Set(activeAudios.map(item => item.uid));
+    const queuedUids = new Set(playQueue.map(item => item._uid));
+
+    document.querySelectorAll(".category-btn").forEach(btn => {
+        const uid = btn.dataset.uid;
+        btn.classList.toggle("playing", playingUids.has(uid));
+        btn.classList.toggle("queued", queuedUids.has(uid));
+    });
+}
+
+function updateStatusDisplay(customText) {
+    const nowPlaying = document.getElementById("nowPlaying");
+    const activeBadge = document.getElementById("activeCountBadge");
+    const queueBadge = document.getElementById("playQueue");
+
+    if (nowPlaying && customText) {
+        nowPlaying.textContent = customText;
+    } else if (nowPlaying && activeAudios.length > 0) {
+        const latest = activeAudios[activeAudios.length - 1];
+        nowPlaying.textContent = `正在播放：${latest.data.name}`;
     }
-});
 
-// 添加测试功能
-function testAudioPlayback() {
-    console.log('测试音频播放...');
-    
-    // 测试一个已知能播放的音频
-    const testAudio = new Audio('https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3');
-    testAudio.volume = 0.1;
-    
-    testAudio.play().then(() => {
-        console.log('测试音频播放成功 - 基础音频功能正常');
-        testAudio.pause();
-    }).catch(error => {
-        console.error('测试音频播放失败:', error);
-    });
+    if (activeBadge) {
+        activeBadge.textContent = `播放中: ${activeAudios.length}`;
+    }
+
+    if (queueBadge) {
+        queueBadge.textContent = `队列: ${playQueue.length}`;
+        queueBadge.classList.toggle("hidden", playQueue.length === 0);
+    }
+
+    updateEqAnimation();
 }
 
-// 页面加载后自动测试
-setTimeout(testAudioPlayback, 2000);
+function updateEqAnimation() {
+    const eq = document.getElementById("eqBars");
+    if (!eq) return;
+    const isActivelyPlaying = activeAudios.some(item => !item.audio.paused);
+    eq.classList.toggle("active", isActivelyPlaying);
+}
+
+// =========================================
+// 工具函数
+// =========================================
+function escapeHtml(str) {
+    return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+function highlightText(text, keyword) {
+    const safe = escapeHtml(text);
+    if (!keyword) return safe;
+    const escapedKw = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(`(${escapedKw})`, "gi");
+    return safe.replace(regex, '<mark class="hl">$1</mark>');
+}
+
+let toastTimer = null;
+function showToast(message) {
+    const container = document.getElementById("toastContainer");
+    if (!container) return;
+    container.innerHTML = "";
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = message;
+    container.appendChild(el);
+
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+        el.remove();
+    }, 2000);
+}
