@@ -6,6 +6,9 @@ const SITE_CONFIG = {
     bio: "B站虚拟主播「鱼沢Orange」（妖精管理局·猫猫祟祟）的专属音声按钮站！点击任意按钮即可播放，支持搜索、收藏、鬼畜重叠与倍速玩梗 🍊",
     // 如果有头像图片链接（如 OSS / 图床链接），填在下面引号里就会自动替换默认橘子徽章
     avatarUrl: "https://i0.hdslb.com/bfs/face/54f9ac260a0daba5177550a296c5d083478e1075.jpg",
+    // Cloudflare Worker 全站播放统计接口地址（部署好 Worker 后把网址填进下面引号里，末尾不要带斜杠）
+    // 例如："https://yuzeorange-stats.你的子域名.workers.dev"
+    statsApiUrl: "https://yuzeorange-stats.shaotianqi625.workers.dev",
     links: [
         {
             label: "B站主页",
@@ -37,10 +40,12 @@ const STORAGE_KEYS = {
     VOLUME: "yuze_orange_volume",
     RATE: "yuze_orange_rate",
     OVERLAP: "yuze_orange_overlap",
-    MODE: "yuze_orange_mode"
+    MODE: "yuze_orange_mode",
+    LOCAL_PLAYS: "yuze_orange_local_plays",
+    LOCAL_TOTAL_PLAYS: "yuze_orange_local_total_plays"
 };
 
-let normalizedAudios = []; // 带唯一 _uid 的音频列表
+let normalizedAudios = []; // 带唯一 _uid 和 _statKey 的音频列表
 let audioByUid = new Map();
 let categoriesOrder = [];
 
@@ -59,7 +64,19 @@ let favoritesSet = new Set();
 let collapsedCategories = new Set();
 let showOnlyFavorites = false;
 let showOnlyNew = false;
+let showRankMode = false;
+let rankTab = "global"; // global | local
 let searchKeyword = "";
+
+// 播放次数统计状态（全站 + 个人）
+let globalPlayCounts = {}; // { [statKey]: number }
+let globalTotalPlays = 0;
+let globalStatsLoaded = false;
+let globalStatsError = false;
+let localPlayCounts = {}; // { [statKey]: number }
+let localTotalPlays = 0;
+let pendingHitQueue = []; // 待批量上报给 Cloudflare Worker 的 statKey
+let hitFlushTimer = null;
 
 // =========================================
 // 初始化
@@ -71,11 +88,13 @@ document.addEventListener("DOMContentLoaded", () => {
     initControlsAndEvents();
     renderAll();
     updateStatusDisplay();
+    fetchGlobalPlayStats();
 });
 
 function prepareAudioData() {
     const rawList = (typeof audioData !== "undefined" && Array.isArray(audioData)) ? audioData : [];
     const seenCategories = new Set();
+    const seenIdCount = new Map();
 
     normalizedAudios = rawList.map((item, index) => {
         const uid = `a_${index}_${item.id ?? index}`;
@@ -84,10 +103,16 @@ function prepareAudioData() {
             seenCategories.add(category);
             categoriesOrder.push(category);
         }
+        const rawId = item.id !== undefined && item.id !== null ? String(item.id) : String(index);
+        const dupSeq = (seenIdCount.get(rawId) || 0) + 1;
+        seenIdCount.set(rawId, dupSeq);
+        const statKey = dupSeq === 1 ? `id_${rawId}` : `id_${rawId}_${dupSeq}`;
+
         const entry = {
             ...item,
             category,
             _uid: uid,
+            _statKey: statKey,
             _index: index,
             _favKey: item.url || `${category}::${item.name}`
         };
@@ -136,6 +161,23 @@ function loadUserPreferences() {
     if (["single", "loop", "random", "sequence"].includes(savedMode)) {
         playMode = savedMode;
     }
+
+    // 个人播放次数记录
+    try {
+        const savedLocalPlays = JSON.parse(localStorage.getItem(STORAGE_KEYS.LOCAL_PLAYS) || "{}");
+        if (savedLocalPlays && typeof savedLocalPlays === "object" && !Array.isArray(savedLocalPlays)) {
+            localPlayCounts = savedLocalPlays;
+        }
+    } catch (_) {
+        localPlayCounts = {};
+    }
+
+    const savedLocalTotal = parseInt(localStorage.getItem(STORAGE_KEYS.LOCAL_TOTAL_PLAYS) || "", 10);
+    if (!Number.isNaN(savedLocalTotal) && savedLocalTotal >= 0) {
+        localTotalPlays = savedLocalTotal;
+    } else {
+        localTotalPlays = Object.values(localPlayCounts).reduce((sum, n) => sum + (Number(n) || 0), 0);
+    }
 }
 
 function initProfileCard() {
@@ -157,6 +199,7 @@ function initProfileCard() {
     }
 
     updateFavStats();
+    updatePlayStatsHeader();
 
     if (linksWrap) {
         linksWrap.innerHTML = "";
@@ -233,6 +276,18 @@ function initControlsAndEvents() {
 
     // 只看最新
     const newFilterBtn = document.getElementById("newFilterBtn");
+    const favFilterBtn = document.getElementById("favFilterBtn");
+    const hotFilterBtn = document.getElementById("hotFilterBtn");
+
+    hotFilterBtn?.addEventListener("click", () => {
+        showRankMode = !showRankMode;
+        hotFilterBtn.classList.toggle("active", showRankMode);
+        if (showRankMode && !hasStatsApi()) {
+            rankTab = "local";
+        }
+        renderAll();
+    });
+
     newFilterBtn?.addEventListener("click", () => {
         showOnlyNew = !showOnlyNew;
         newFilterBtn.classList.toggle("active", showOnlyNew);
@@ -240,11 +295,18 @@ function initControlsAndEvents() {
     });
 
     // 只看收藏
-    const favFilterBtn = document.getElementById("favFilterBtn");
     favFilterBtn?.addEventListener("click", () => {
         showOnlyFavorites = !showOnlyFavorites;
         favFilterBtn.classList.toggle("active", showOnlyFavorites);
         renderAll();
+    });
+
+    // 页面关闭/切后台前把未发送的点击统计兜底发出
+    window.addEventListener("pagehide", () => flushPendingHits(true));
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") {
+            flushPendingHits(true);
+        }
     });
 
     // 全部折叠 / 展开
@@ -270,10 +332,12 @@ function initControlsAndEvents() {
         searchKeyword = "";
         showOnlyFavorites = false;
         showOnlyNew = false;
+        showRankMode = false;
         if (searchInput) searchInput.value = "";
         clearSearchBtn?.classList.add("hidden");
         favFilterBtn?.classList.remove("active");
         newFilterBtn?.classList.remove("active");
+        hotFilterBtn?.classList.remove("active");
         renderAll();
     });
 
@@ -475,13 +539,14 @@ function renderAll() {
     nav.innerHTML = "";
 
     // 搜索结果统计条
-    if (searchKeyword || showOnlyFavorites || showOnlyNew) {
+    if (searchKeyword || showOnlyFavorites || showOnlyNew || showRankMode) {
         resultBar.classList.remove("hidden");
         const descParts = [];
+        if (showRankMode) descParts.push(rankTab === "global" ? "🔥 全站热门排行" : "🎧 我的常听排行");
         if (showOnlyNew) descParts.push("仅看最新");
         if (showOnlyFavorites) descParts.push("仅看收藏");
         if (searchKeyword) descParts.push(`关键词「${escapeHtml(searchKeyword)}」`);
-        resultBar.innerHTML = `<span>${descParts.join(" · ")}：找到 <strong>${filtered.length}</strong> 条音声</span>`;
+        resultBar.innerHTML = `<span>${descParts.join(" · ")}：共 <strong>${filtered.length}</strong> 条音声</span>`;
     } else {
         resultBar.classList.add("hidden");
     }
@@ -502,11 +567,29 @@ function renderAll() {
 
     emptyState?.classList.add("hidden");
 
+    // 排行榜专属视图
+    if (showRankMode) {
+        container.appendChild(createFullRankingSection(filtered));
+        updateButtonStates();
+        updateCollapseAllButtonUI();
+        return;
+    }
+
     // 收藏置顶区（非筛选状态下，有收藏时置顶展示）
     const favAudios = normalizedAudios.filter(a => favoritesSet.has(a._favKey));
     if (!showOnlyFavorites && !showOnlyNew && !searchKeyword && favAudios.length > 0) {
         nav.appendChild(createNavPill("⭐ 我的收藏", favAudios.length, "cat-sec-favorites"));
         container.appendChild(createCategorySection("⭐ 我的收藏", favAudios, "cat-sec-favorites", true));
+    }
+
+    // 首页热门 TOP 10 置顶区（非筛选状态下，有播放记录时展示）
+    if (!showOnlyFavorites && !showOnlyNew && !searchKeyword) {
+        const topList = getRankedAudios(normalizedAudios, hasStatsApi() && globalStatsLoaded ? "global" : "local", 10, true);
+        if (topList.length > 0) {
+            const topTitle = hasStatsApi() && globalStatsLoaded ? "🔥 全站热门 TOP 10" : "🔥 我的常听 TOP 10";
+            nav.appendChild(createNavPill("🔥 热门榜", topList.length, "cat-sec-hot-top"));
+            container.appendChild(createHotTopSection(topTitle, topList, "cat-sec-hot-top"));
+        }
     }
 
     // 按分类分组渲染
@@ -588,36 +671,7 @@ function createCategorySection(category, audios, sectionId, isFavSection) {
     buttonsWrap.className = "category-buttons";
 
     audios.forEach(audio => {
-        const wrap = document.createElement("div");
-        wrap.className = "voice-btn-wrap";
-
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "category-btn";
-        btn.dataset.uid = audio._uid;
-        btn.innerHTML = `
-            <span class="btn-play-dot" aria-hidden="true"></span>
-            <span class="btn-wave" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span class="btn-name">${highlightText(audio.name, searchKeyword)}</span>
-            ${audio.isNew ? '<span class="new-tag">NEW</span>' : ''}
-        `;
-        btn.addEventListener("click", () => handleAudioClick(audio));
-
-        const isFav = favoritesSet.has(audio._favKey);
-        const starBtn = document.createElement("button");
-        starBtn.type = "button";
-        starBtn.className = `fav-star-btn${isFav ? " is-fav" : ""}`;
-        starBtn.title = isFav ? "取消收藏" : "加入收藏";
-        starBtn.setAttribute("aria-label", isFav ? "取消收藏" : "加入收藏");
-        starBtn.textContent = isFav ? "★" : "☆";
-        starBtn.addEventListener("click", e => {
-            e.stopPropagation();
-            toggleFavorite(audio);
-        });
-
-        wrap.appendChild(btn);
-        wrap.appendChild(starBtn);
-        buttonsWrap.appendChild(wrap);
+        buttonsWrap.appendChild(createVoiceButtonElement(audio));
     });
 
     section.appendChild(header);
@@ -643,6 +697,7 @@ function toggleFavorite(audio) {
     }
     localStorage.setItem(STORAGE_KEYS.FAVORITES, JSON.stringify([...favoritesSet]));
     updateFavStats();
+    updatePlayStatsHeader();
     renderAll();
 }
 
@@ -692,6 +747,7 @@ function playAudioInstance(audioData, sessionId) {
     const record = { instanceId, uid: audioData._uid, audio, data: audioData };
 
     activeAudios.push(record);
+    recordAudioPlay(audioData);
     updateButtonStates();
     updateStatusDisplay(`正在播放：${audioData.name}`);
 
@@ -982,3 +1038,370 @@ function showToast(message) {
         el.remove();
     }, 2000);
 }
+
+// =========================================
+// 播放次数统计（Cloudflare Worker 全站 + 本地个人）与排行榜
+// =========================================
+function getStatsApiBase() {
+    return (SITE_CONFIG.statsApiUrl || "").trim().replace(/\/+$/, "");
+}
+
+function hasStatsApi() {
+    return /^https?:\/\//i.test(getStatsApiBase());
+}
+
+function formatCount(num) {
+    const n = Number(num) || 0;
+    if (n >= 100000) return `${(n / 10000).toFixed(1)}万`;
+    return n.toLocaleString("zh-CN");
+}
+
+function getDisplayCount(audio, mode = null) {
+    const useMode = mode || (hasStatsApi() && globalStatsLoaded ? "global" : "local");
+    if (useMode === "global") {
+        return Number(globalPlayCounts[audio._statKey]) || 0;
+    }
+    return Number(localPlayCounts[audio._statKey]) || 0;
+}
+
+function getPlayCountTooltip(audio) {
+    const localN = Number(localPlayCounts[audio._statKey]) || 0;
+    if (hasStatsApi() && globalStatsLoaded) {
+        const globalN = Number(globalPlayCounts[audio._statKey]) || 0;
+        return `全站播放 ${globalN} 次 · 我听过 ${localN} 次`;
+    }
+    return `我听过 ${localN} 次`;
+}
+
+function createVoiceButtonElement(audio, rankIndex = null, countMode = null) {
+    const wrap = document.createElement("div");
+    wrap.className = "voice-btn-wrap";
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "category-btn";
+    btn.dataset.uid = audio._uid;
+    btn.dataset.statKey = audio._statKey;
+    btn.title = getPlayCountTooltip(audio);
+
+    const countVal = getDisplayCount(audio, countMode);
+    let rankBadgeHtml = "";
+    if (rankIndex !== null) {
+        const medals = ["🥇", "🥈", "🥉"];
+        const medal = rankIndex < 3 ? medals[rankIndex] : `#${rankIndex + 1}`;
+        const medalClass = rankIndex < 3 ? `rank-medal top-${rankIndex + 1}` : "rank-medal";
+        rankBadgeHtml = `<span class="${medalClass}">${medal}</span>`;
+    }
+
+    const countBadgeHtml = countVal > 0
+        ? `<span class="btn-play-count" data-count-mode="${countMode || "auto"}">${formatCount(countVal)}</span>`
+        : `<span class="btn-play-count hidden" data-count-mode="${countMode || "auto"}">0</span>`;
+
+    btn.innerHTML = `
+        ${rankBadgeHtml}
+        <span class="btn-play-dot" aria-hidden="true"></span>
+        <span class="btn-wave" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="btn-name">${highlightText(audio.name, searchKeyword)}</span>
+        ${audio.isNew ? '<span class="new-tag">NEW</span>' : ""}
+        ${countBadgeHtml}
+    `;
+    btn.addEventListener("click", () => handleAudioClick(audio));
+
+    const isFav = favoritesSet.has(audio._favKey);
+    const starBtn = document.createElement("button");
+    starBtn.type = "button";
+    starBtn.className = `fav-star-btn${isFav ? " is-fav" : ""}`;
+    starBtn.title = isFav ? "取消收藏" : "加入收藏";
+    starBtn.setAttribute("aria-label", isFav ? "取消收藏" : "加入收藏");
+    starBtn.textContent = isFav ? "★" : "☆";
+    starBtn.addEventListener("click", e => {
+        e.stopPropagation();
+        toggleFavorite(audio);
+    });
+
+    wrap.appendChild(btn);
+    wrap.appendChild(starBtn);
+    return wrap;
+}
+
+function getRankedAudios(sourceList, mode = "global", limit = null, onlyNonZero = false) {
+    const countsMap = mode === "global" ? globalPlayCounts : localPlayCounts;
+    let list = sourceList.map(a => ({
+        audio: a,
+        count: Number(countsMap[a._statKey]) || 0
+    }));
+    if (onlyNonZero) {
+        list = list.filter(item => item.count > 0);
+    }
+    list.sort((a, b) => b.count - a.count || a.audio._index - b.audio._index);
+    if (limit !== null) {
+        list = list.slice(0, limit);
+    }
+    return list.map(item => item.audio);
+}
+
+function createHotTopSection(title, topAudios, sectionId) {
+    const section = document.createElement("section");
+    section.id = sectionId;
+    section.className = "category-section hot-section";
+
+    const mode = hasStatsApi() && globalStatsLoaded ? "global" : "local";
+
+    const header = document.createElement("div");
+    header.className = "category-header";
+    header.innerHTML = `
+        <div class="category-header-left">
+            <h2 class="category-title">${escapeHtml(title)}</h2>
+            <span class="category-count">TOP ${topAudios.length}</span>
+        </div>
+        <div class="category-header-right">
+            <button type="button" class="cat-random-btn view-full-rank-btn" title="查看完整排行榜">🏆 完整榜单</button>
+            <button type="button" class="collapse-chevron" title="折叠/展开" aria-label="折叠或展开">▾</button>
+        </div>
+    `;
+
+    header.querySelector(".view-full-rank-btn").addEventListener("click", e => {
+        e.stopPropagation();
+        showRankMode = true;
+        rankTab = mode;
+        document.getElementById("hotFilterBtn")?.classList.add("active");
+        renderAll();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+
+    header.addEventListener("click", () => {
+        section.classList.toggle("collapsed");
+    });
+
+    const buttonsWrap = document.createElement("div");
+    buttonsWrap.className = "category-buttons";
+    topAudios.forEach((audio, idx) => {
+        buttonsWrap.appendChild(createVoiceButtonElement(audio, idx, mode));
+    });
+
+    section.appendChild(header);
+    section.appendChild(buttonsWrap);
+    return section;
+}
+
+function createFullRankingSection(filteredAudios) {
+    const section = document.createElement("section");
+    section.className = "category-section hot-section full-rank-section";
+
+    const apiReady = hasStatsApi();
+    if (!apiReady && rankTab === "global") {
+        rankTab = "local";
+    }
+
+    const activeMode = rankTab;
+    const ranked = getRankedAudios(filteredAudios, activeMode, null, false);
+    const hasAnyCount = ranked.some(a => getDisplayCount(a, activeMode) > 0);
+
+    const header = document.createElement("div");
+    header.className = "category-header rank-header";
+    header.innerHTML = `
+        <div class="category-header-left">
+            <h2 class="category-title">🏆 音声播放排行榜</h2>
+            <div class="rank-tabs" role="tablist">
+                <button type="button" class="rank-tab-btn${activeMode === "global" ? " active" : ""}" data-tab="global" ${!apiReady ? 'title="部署 Cloudflare Worker 后启用全站排行"' : ""}>
+                    🔥 全站热门${!apiReady ? "（未配置）" : ""}
+                </button>
+                <button type="button" class="rank-tab-btn${activeMode === "local" ? " active" : ""}" data-tab="local">
+                    🎧 我的常听
+                </button>
+            </div>
+        </div>
+        <div class="category-header-right">
+            <button type="button" class="cat-random-btn exit-rank-btn">↩ 返回分类视图</button>
+        </div>
+    `;
+
+    header.querySelectorAll(".rank-tab-btn").forEach(btn => {
+        btn.addEventListener("click", e => {
+            e.stopPropagation();
+            const targetTab = btn.dataset.tab;
+            if (targetTab === "global" && !hasStatsApi()) {
+                showToast("全站排行需先在 main.js 顶部填入 Cloudflare Worker 地址哦");
+                return;
+            }
+            rankTab = targetTab;
+            renderAll();
+        });
+    });
+
+    header.querySelector(".exit-rank-btn").addEventListener("click", e => {
+        e.stopPropagation();
+        showRankMode = false;
+        document.getElementById("hotFilterBtn")?.classList.remove("active");
+        renderAll();
+    });
+
+    const buttonsWrap = document.createElement("div");
+    buttonsWrap.className = "category-buttons";
+
+    if (!hasAnyCount) {
+        const hint = document.createElement("p");
+        hint.className = "rank-empty-hint";
+        hint.textContent = activeMode === "global"
+            ? (globalStatsError ? "全站数据加载失败，请稍后刷新重试，或先查看「我的常听」~" : "暂时还没有全站播放记录，快点击任意音声成为第一名听众吧 🍊")
+            : "你还没有播放记录，点击任意音声按钮就会自动上榜啦 🍊";
+        buttonsWrap.appendChild(hint);
+    }
+
+    ranked.forEach((audio, idx) => {
+        const count = getDisplayCount(audio, activeMode);
+        buttonsWrap.appendChild(createVoiceButtonElement(audio, count > 0 ? idx : null, activeMode));
+    });
+
+    section.appendChild(header);
+    section.appendChild(buttonsWrap);
+    return section;
+}
+
+function updatePlayStatsHeader() {
+    const globalEl = document.getElementById("globalPlayStats");
+    const localEl = document.getElementById("localPlayStats");
+
+    if (localEl) {
+        localEl.textContent = `🎧 我听过 ${formatCount(localTotalPlays)} 次`;
+    }
+
+    if (globalEl) {
+        if (!hasStatsApi()) {
+            globalEl.classList.add("hidden");
+        } else {
+            globalEl.classList.remove("hidden");
+            if (globalStatsLoaded) {
+                globalEl.textContent = `🔥 全站播放 ${formatCount(globalTotalPlays)} 次`;
+            } else if (globalStatsError) {
+                globalEl.textContent = "🔥 全站播放 暂不可用";
+            } else {
+                globalEl.textContent = "🔥 全站播放 加载中...";
+            }
+        }
+    }
+}
+
+function refreshButtonPlayBadges(statKeys = null) {
+    const keySet = statKeys ? new Set(statKeys) : null;
+    document.querySelectorAll(".category-btn").forEach(btn => {
+        const statKey = btn.dataset.statKey;
+        if (!statKey || (keySet && !keySet.has(statKey))) return;
+        const audio = audioByUid.get(btn.dataset.uid);
+        if (!audio) return;
+
+        btn.title = getPlayCountTooltip(audio);
+        const badge = btn.querySelector(".btn-play-count");
+        if (!badge) return;
+
+        const modeAttr = badge.dataset.countMode;
+        const mode = modeAttr === "global" || modeAttr === "local" ? modeAttr : null;
+        const val = getDisplayCount(audio, mode);
+        badge.textContent = formatCount(val);
+        badge.classList.toggle("hidden", val <= 0);
+    });
+}
+
+async function fetchGlobalPlayStats() {
+    updatePlayStatsHeader();
+    if (!hasStatsApi()) return;
+
+    try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
+        const res = await fetch(`${getStatsApiBase()}/stats`, {
+            method: "GET",
+            signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (data && data.ok) {
+            globalPlayCounts = data.counts || {};
+            globalTotalPlays = Number(data.total) || 0;
+            globalStatsLoaded = true;
+            globalStatsError = false;
+            updatePlayStatsHeader();
+            renderAll();
+        }
+    } catch (_) {
+        globalStatsError = true;
+        updatePlayStatsHeader();
+    }
+}
+
+function recordAudioPlay(audioData) {
+    const key = audioData._statKey;
+    if (!key) return;
+
+    // 1. 个人本地统计（立即生效并持久化）
+    localPlayCounts[key] = (Number(localPlayCounts[key]) || 0) + 1;
+    localTotalPlays += 1;
+    try {
+        localStorage.setItem(STORAGE_KEYS.LOCAL_PLAYS, JSON.stringify(localPlayCounts));
+        localStorage.setItem(STORAGE_KEYS.LOCAL_TOTAL_PLAYS, String(localTotalPlays));
+    } catch (_) {}
+
+    // 2. 全站云端统计（先乐观 +1，再 1.2 秒批量打包上报）
+    if (hasStatsApi()) {
+        globalPlayCounts[key] = (Number(globalPlayCounts[key]) || 0) + 1;
+        globalTotalPlays += 1;
+        pendingHitQueue.push(key);
+        if (pendingHitQueue.length >= 15) {
+            flushPendingHits(false);
+        } else {
+            clearTimeout(hitFlushTimer);
+            hitFlushTimer = setTimeout(() => flushPendingHits(false), 1200);
+        }
+    }
+
+    updatePlayStatsHeader();
+    refreshButtonPlayBadges([key]);
+}
+
+function flushPendingHits(useBeacon = false) {
+    clearTimeout(hitFlushTimer);
+    hitFlushTimer = null;
+    if (!hasStatsApi() || pendingHitQueue.length === 0) return;
+
+    const batch = pendingHitQueue.splice(0, 20);
+    const endpoint = `${getStatsApiBase()}/hit`;
+    const payload = JSON.stringify({ ids: batch });
+
+    if (useBeacon && navigator.sendBeacon) {
+        try {
+            const blob = new Blob([payload], { type: "application/json" });
+            navigator.sendBeacon(endpoint, blob);
+            return;
+        } catch (_) {}
+    }
+
+    fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+        keepalive: true
+    })
+        .then(res => (res.ok ? res.json() : null))
+        .then(data => {
+            if (!data || !data.ok) return;
+            if (typeof data.total === "number") {
+                globalTotalPlays = Math.max(globalTotalPlays, data.total);
+            }
+            const changedKeys = [];
+            if (data.updated && typeof data.updated === "object") {
+                for (const [k, v] of Object.entries(data.updated)) {
+                    const num = Number(v) || 0;
+                    globalPlayCounts[k] = Math.max(Number(globalPlayCounts[k]) || 0, num);
+                    changedKeys.push(k);
+                }
+            }
+            globalStatsLoaded = true;
+            updatePlayStatsHeader();
+            if (changedKeys.length > 0) {
+                refreshButtonPlayBadges(changedKeys);
+            }
+        })
+        .catch(() => {});
+}
+

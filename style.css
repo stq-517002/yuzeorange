@@ -285,6 +285,23 @@ body {
     background: var(--accent-soft);
 }
 
+.meta-pill-global {
+    color: #E8561A;
+    background: rgba(255, 107, 43, 0.14);
+    border: 1px solid rgba(255, 107, 43, 0.24);
+}
+
+[data-theme="dark"] .meta-pill-global {
+    color: #FFA06B;
+    background: rgba(255, 122, 47, 0.18);
+    border-color: rgba(255, 139, 66, 0.3);
+}
+
+.meta-pill-local {
+    color: var(--text-secondary);
+    background: var(--bg-subtle);
+}
+
 .profile-links {
     display: flex;
     flex-wrap: wrap;
@@ -1456,3 +1473,119 @@ kbd {
         height: 40px;
     }
 }
+
+/* =========================================
+   播放统计角标 & 热门排行榜
+   ========================================= */
+.category-section.hot-section {
+    border-color: var(--border-strong);
+    background: linear-gradient(180deg, rgba(255, 122, 47, 0.08) 0%, var(--bg-card) 130px);
+}
+
+.rank-header {
+    cursor: default;
+    flex-wrap: wrap;
+}
+
+.rank-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-color);
+}
+
+.rank-tab-btn {
+    padding: 4px 12px;
+    border-radius: var(--radius-pill);
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.18s ease;
+    white-space: nowrap;
+}
+
+.rank-tab-btn:hover {
+    color: var(--accent);
+}
+
+.rank-tab-btn.active {
+    background: var(--accent);
+    color: #fff;
+    box-shadow: 0 2px 8px rgba(255, 122, 47, 0.28);
+}
+
+.rank-medal {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 800;
+    min-width: 22px;
+    height: 20px;
+    padding: 0 5px;
+    border-radius: 6px;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+}
+
+.rank-medal.top-1,
+.rank-medal.top-2,
+.rank-medal.top-3 {
+    background: transparent;
+    font-size: 15px;
+    padding: 0;
+    min-width: 18px;
+}
+
+.category-btn.playing .rank-medal {
+    background: rgba(255, 255, 255, 0.24);
+    color: #fff;
+}
+
+.category-btn.playing .rank-medal.top-1,
+.category-btn.playing .rank-medal.top-2,
+.category-btn.playing .rank-medal.top-3 {
+    background: transparent;
+}
+
+.btn-play-count {
+    display: inline-flex;
+    align-items: center;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    padding: 3px 7px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+    flex-shrink: 0;
+    transition: background 0.2s ease, color 0.2s ease;
+}
+
+.category-btn:hover .btn-play-count {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.category-btn.playing .btn-play-count {
+    background: rgba(255, 255, 255, 0.24);
+    color: #fff;
+}
+
+.rank-empty-hint {
+    width: 100%;
+    padding: 10px 14px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    font-size: 13px;
+    margin-bottom: 6px;
+}
+

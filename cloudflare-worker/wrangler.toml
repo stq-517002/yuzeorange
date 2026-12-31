@@ -1,0 +1,9 @@
+name = "yuzeorange-stats"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# 部署时替换为你创建的 D1 数据库 ID（或直接在 Cloudflare 网页后台绑定变量名 DB）
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "yuzeorange-stats-db"
+# database_id = "替换为你的D1数据库ID"

@@ -58,6 +58,8 @@
                     <p class="profile-bio" id="siteBio">欢迎来到鱼沢Orange 的专属音声按钮站！点击任意按钮即可播放，支持搜索、收藏、鬼畜重叠和倍速玩梗 🍊</p>
                     <div class="profile-meta">
                         <span class="meta-pill" id="totalStats">加载中...</span>
+                        <span class="meta-pill meta-pill-global" id="globalPlayStats" title="全站所有访客累计播放次数">🔥 全站播放 --</span>
+                        <span class="meta-pill meta-pill-local" id="localPlayStats" title="你在本设备上累计播放次数">🎧 我听过 0 次</span>
                         <span class="meta-pill meta-pill-fav" id="favStats">⭐ 0 收藏</span>
                     </div>
                     <div class="profile-links" id="profileLinks">
@@ -80,6 +82,10 @@
                 </div>
 
                 <div class="toolbar-actions">
+                    <button type="button" class="pill-action-btn" id="hotFilterBtn" title="按播放次数查看热门排行榜">
+                        <span>🏆</span>
+                        <span>排行</span>
+                    </button>
                     <button type="button" class="pill-action-btn" id="newFilterBtn" title="只看最新加入的音声">
                         <span>🆕</span>
                         <span>最新</span>
