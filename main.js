@@ -6,9 +6,8 @@ const SITE_CONFIG = {
     bio: "B站虚拟主播「鱼沢Orange」（妖精管理局·猫猫祟祟）的专属音声按钮站！点击任意按钮即可播放，支持搜索、收藏、鬼畜重叠与倍速玩梗 🍊",
     // 如果有头像图片链接（如 OSS / 图床链接），填在下面引号里就会自动替换默认橘子徽章
     avatarUrl: "https://i0.hdslb.com/bfs/face/54f9ac260a0daba5177550a296c5d083478e1075.jpg",
-    // Cloudflare Worker 全站播放统计接口地址（部署好 Worker 后把网址填进下面引号里，末尾不要带斜杠）
-    // 例如："https://yuzeorange-stats.你的子域名.workers.dev"
-    statsApiUrl: "https://yuzeorange-stats.shaotianqi625.workers.dev",
+    // Cloudflare Worker 全站播放统计接口地址（已绑定自定义域名，国内直连可访问）
+    statsApiUrl: "https://stats.bingrongtianming.top",
     links: [
         {
             label: "B站主页",
